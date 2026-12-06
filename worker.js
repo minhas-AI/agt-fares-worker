@@ -66,29 +66,45 @@ async function travelpayouts(env, q) {
     return json({ ok: false, provider: "travelpayouts", error: "not_configured",
       message: "TRAVELPAYOUTS_TOKEN is not set on the proxy. Use the built-in indicative search." });
   }
-  const params = new URLSearchParams({
-    origin: q.origin, destination: q.destination,
-    departure_at: q.departure_at, one_way: q.oneWay ? "true" : "false",
-    currency: "aud", sorting: "price", direct: "false", limit: "30", page: "1"
-  });
-  if (!q.oneWay && q.return_at) params.set("return_at", q.return_at);
-  if (env.TRAVELPAYOUTS_MARKET) params.set("market", env.TRAVELPAYOUTS_MARKET);
-  let res;
-  try {
-    res = await fetch(TP_URL + "?" + params.toString(), {
-      headers: { "X-Access-Token": token, "Accept-Encoding": "gzip" }
+  async function fetchTP(departure_at, return_at) {
+    const params = new URLSearchParams({
+      origin: q.origin, destination: q.destination,
+      departure_at: departure_at, one_way: q.oneWay ? "true" : "false",
+      currency: "aud", sorting: "price", direct: "false", limit: "30", page: "1"
     });
-  } catch (e) {
-    return json({ ok: false, provider: "travelpayouts", error: "upstream_error",
-      message: "Could not reach Travelpayouts. Use the built-in indicative search." });
+    if (!q.oneWay && return_at) params.set("return_at", return_at);
+    if (env.TRAVELPAYOUTS_MARKET) params.set("market", env.TRAVELPAYOUTS_MARKET);
+    let res;
+    try {
+      res = await fetch(TP_URL + "?" + params.toString(), {
+        headers: { "X-Access-Token": token, "Accept-Encoding": "gzip" }
+      });
+    } catch (e) {
+      return { error: "upstream_error" };
+    }
+    let body = null;
+    try { body = await res.json(); } catch (e) { body = null; }
+    if (!res.ok || !body || body.success !== true || !Array.isArray(body.data)) {
+      return { error: "upstream_error" };
+    }
+    return { data: body.data.filter((d) => d && typeof d.price === "number" && d.price > 0) };
   }
-  let body = null;
-  try { body = await res.json(); } catch (e) { body = null; }
-  if (!res.ok || !body || body.success !== true || !Array.isArray(body.data)) {
+  let first = await fetchTP(q.departure_at, q.return_at);
+  if (first.error) {
     return json({ ok: false, provider: "travelpayouts", error: "upstream_error",
       message: "Travelpayouts returned no usable fare data. Use the built-in indicative search." });
   }
-  const items = body.data.filter((d) => d && typeof d.price === "number" && d.price > 0);
+  let items = first.data;
+  let flexibleMonth = false;
+  if (items.length === 0) {
+    const depMonth = q.departure_at.slice(0, 7);
+    const retMonth = q.return_at ? q.return_at.slice(0, 7) : "";
+    let second = await fetchTP(depMonth, retMonth);
+    if (!second.error && second.data.length > 0) {
+      items = second.data;
+      flexibleMonth = true;
+    }
+  }
   const results = items
     .filter((d) => d.actual !== false)
     .map((d) => tpResult(d, q.passengers))
@@ -96,7 +112,10 @@ async function travelpayouts(env, q) {
     .slice(0, 10);
   return json({
     ok: true, provider: "travelpayouts", source: "travelpayouts-cache",
-    sourceLabel: "Cached fare, found in the last 48 hours, confirm live price on WhatsApp before payment",
+    sourceLabel: flexibleMonth
+      ? "Cached fare, cheapest in the same month, confirm live price on WhatsApp before payment"
+      : "Cached fare, found in the last 48 hours, confirm live price on WhatsApp before payment",
+    flexibleMonth: flexibleMonth,
     configured: true, origin: q.origin, destination: q.destination,
     departureAt: q.departure_at, returnAt: q.oneWay ? null : q.return_at,
     oneWay: q.oneWay, currency: "AUD", passengers: q.passengers,
